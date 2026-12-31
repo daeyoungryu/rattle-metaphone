@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+mod limits {
+    #![dialect(Rattle)]
+    #[total]
+    pub fn bounded(n: u32, cap: u32) -> u32
+        ensures { n ≤ cap → result ≡ n }
+        ensures { cap < n → result ≡ cap }
+    {
+        if n <= cap { n } else { cap }
+    }
+}
+
+fn reject() -> ! { std::process::exit(2) }
+fn main() {
+    let mut input = Vec::new();
+    io::stdin().take(8000001).read_to_end(&mut input).unwrap();
+    if input.is_empty() || input.len() > 8000000 { reject(); }
+    let mut out = Vec::with_capacity(input.len());
+    for (i, word) in input.split(|&b| b == 10).enumerate() {
+        let size = word.len() as u32;
+        if i >= 100000 || size == 0 || size != limits::bounded(size, 128)
+            || !word.iter().all(u8::is_ascii_lowercase) { reject(); }
+        encode(word, &mut out);
+        out.push(10);
+    }
+    io::stdout().write_all(&out).unwrap();
+}
+// ASCII token transducer. Each action emits two fragments and advances by 1..4.
+// The last action is retained for the ambiguous GH cases of Metaphone 0.6.
+type Step = (&'static str, &'static str, usize);
+fn both(s: &'static str, n: usize) -> Step { (s,s,n) }
+fn vowel(c: u8) -> bool { b"aeiouy".contains(&c) }
+
+fn encode(word: &[u8], out: &mut Vec<u8>) {
+    let s = std::str::from_utf8(word).unwrap();
+    let buf = format!("....{}......", s);
+    let b=buf.as_bytes();
+    let mut alt=Vec::with_capacity(word.len());
+    let origin=out.len();
+    let german=s.contains('w') || s.contains('k') || s.contains("cz");
+    let sch=s.starts_with("sch");
+    let mut pos=4;
+    if ["gn","kn","pn","wr","ps"].iter().any(|z| s.starts_with(z)) { pos+=1; }
+    if word[0]==b'x' { pos+=1; out.push(b'S'); alt.push(b'S'); }
+    let mut action=both("",1);
+    while pos<4+word.len() {
+        let first=pos==4;
+        let last=pos==word.len()+3;
+        let prev=b[pos-1];
+        let ch=b[pos];
+        let next=b[pos+1];
+        let after=b[pos+2];
+        let two=&buf[pos+1..pos+3];
+        let ctx=&buf[pos-1..pos+3];
+        let tail=&buf[pos..];
+        let prior=&buf[pos-2..pos];
+        let same=1+usize::from(next==ch);
+        action=match ch {
+            c if vowel(c) => both(if first {"A"} else {""},1),
+            b'b'=>both("P",same),
+            b'f'|b'v'=>both("F",same),
+            b'k'|b'q'=>both("K",same),
+            b'n'=>both("N",same),
+            b'm'=>both("M",same),
+            b'p' if next==b'h'=>both("F",2),
+            b'p'=>both("P", if next==b'b' {2} else {same}),
+            b'd'=>match next {
+                b'g' if b"iey".contains(&after)=>both("J",3),
+                b'g'=>both("TK",2),
+                b'd'|b't'=>both("T",2),
+                _=>both("T",1)
+            },
+            b'h'=>if (first || vowel(prev)) && vowel(next) {both("H",2)} else {both("",1)},
+            b'r' if last && prior=="ie" && !german && !matches!(&buf[pos-4..pos-2],"ma"|"me")=>("","R",1),
+            b'r'=>both("R",same),
+            b'l' if same==2 && ((pos==word.len()+1 && matches!(ctx,"illa"|"illo"|"alle")) ||
+                      (ctx=="alle" && ["as","os","a","o"].iter().any(|x|s.ends_with(x))))=>("L","",2),
+            b'l'=>both("L",same),
+            b'x'=> {
+                let mute=last && (matches!(prior,"au"|"ou")||s.ends_with("iaux")||s.ends_with("eaux"));
+                both(if mute {""} else {"KS"}, if next==b'c'{2}else{same})
+            },
+            b'w'=>match next {
+                b'r'=>both("R",2),
+                v if first && vowel(v)=>("A","F",1),
+                b'h' if first=>both("A",1),
+                _ if sch || (last && vowel(prev)) || matches!(&buf[pos-1..pos+4],"owski"|"owsky"|"ewski"|"ewsky")=>("","F",1),
+                _ if tail.starts_with("wicz") || tail.starts_with("witz")=>("TS","FX",4),
+                _=>both("",1)
+            },
+            b'z' if next==b'h'=>both("J",2),
+            b'z' if (german && !first && prev!=b't') || matches!(two,"zo"|"zi"|"za")=>("S","TS",same),
+            b'z'=>both("S",same),
+            b't' if tail.starts_with("tion") || matches!(two,"ia"|"ch")=>both("X",3),
+            b't' if next==b'h' || two=="th"=>{
+                if sch || matches!(&buf[pos+2..pos+4],"om"|"am"){both("T",2)}else{("0","T",2)}
+            },
+            b't'=>both("T",if next==b'd'{2}else{same}),
+            b'j' if tail.starts_with("jose")=>("J","H",same),
+            b'j' if first=>("J","A",same),
+            b'j' if vowel(prev) && !german && b"ao".contains(&next)=>("J","H",same),
+            b'j' if last=>("J"," ",1),
+            b'j' if b"ltksnmbz".contains(&next) || b"skl".contains(&prev)=>both("",same),
+            b'j'=>both("J",same),
+            b's'=> match next {
+                b'l' if matches!(prev,b'i'|b'y')=>both("",1),
+                _ if first && s.starts_with("sugar")=>("X","S",1),
+                b'h'=>both(if matches!(&tail[2..5],"eim"|"oek"|"olm"|"olz") {"S"} else {"X"},2),
+                b'i' if matches!(after,b'a'|b'o')=>("S",if german {"S"}else{"X"},3),
+                b'z'=>("S","X",2),
+                b'm'|b'n'|b'l'|b'w' if first=>("S","X",1),
+                b'c' if after==b'h'=> match &tail[3..5] {
+                    "er"|"en"=>("X","SK",3),
+                    "oo"|"uy"|"ed"|"em"=>both("SK",3),
+                    _ if first && !vowel(b[pos+3]) && b[pos+3]!=b'w'=>("X","S",3),
+                    _=>both("X",3)
+                },
+                b'c'=>both(if b"iey".contains(&after) {"S"}else{"SK"},3),
+                _ if last && matches!(prior,"ai"|"oi")=>("","S",1),
+                _=>both("S",same)
+            },
+            b'g'=>match next {
+                b'h' if first=>both(if after==b'i'{"J"}else{"K"},2),
+                b'h' if !vowel(prev)=>both("K",2),
+                b'h' if pos<7=>action,
+                b'h' if b"bhd".contains(&b[pos-2]) || b"bhd".contains(&b[pos-3]) || b"bh".contains(&b[pos-4])=>both("",2),
+                b'h' if prev==b'u' && b"cglrt".contains(&b[pos-3])=>both("F",2),
+                b'h' if prev==b'i'=>action,
+                b'h'=>both("K",2),
+                b'n' if pos==5 && vowel(prev) && !german=>("KN","N",2),
+                b'n' if !german && &tail[2..4]!="ey"=>("N","KN",2),
+                b'n'=>both("KN",2),
+                b'l' if after==b'i' && !german=>("KL","L",2),
+                _ if first && (next==b'y' || matches!(two,"es"|"ep"|"eb"|"el"|"ey"|"ib"|"il"|"in"|"ie"|"ei"|"er"))=>("K","J",2),
+                _ if (two=="er" || next==b'y') && !["danger","ranger","manger"].iter().any(|q|s.starts_with(q))
+                    && !b"ei".contains(&prev) && !(next==b'y' && b"ro".contains(&prev))=>("K","J",2),
+                _ if b"eiy".contains(&next) || matches!(ctx,"aggi"|"oggi")=>if sch || two=="et"{both("K",2)}else{("J","K",2)},
+                _=>both("K",same)
+            },
+            b'c'=>match next {
+                b'h' if prev==b'a' && pos>=6 && !vowel(b[pos-2]) && after!=b'i' &&
+                    (after!=b'e' || matches!(&buf[pos-2..pos+4],"bacher"|"macher"))=>both("K",2),
+                _ if first && s.starts_with("caesar")=>both("S",2),
+                b'h' if tail.starts_with("chia")=>both("K",2),
+                b'h' if !first && tail.starts_with("chae")=>("K","X",2),
+                b'h' if first && !s.starts_with("chore") && ["charac","charis","chor","chym","chem"].iter().any(|z|s.starts_with(z))=>both("K",2),
+                b'h' if sch || matches!(&buf[pos-2..pos+4],"orches"|"archit"|"orchid") || b"ts".contains(&after)
+                    || ((first || b"aoue".contains(&prev)) && b"lrnmbhfvw".contains(&after)) || s.starts_with("mc")=>both("K",2),
+                b'h'=>("X",if first {"X"}else{"K"},2),
+                b'z' if prior!="wi"=>("S","X",2),
+                _ if tail.starts_with("ccia")=>both("X",3),
+                b'c' if !(pos==5 && prev==b'm')=>{
+                    if !b"ieh".contains(&after) || &tail[2..4]=="hu"{both("K",2)}
+                    else if (pos==5 && prev==b'a') || matches!(&buf[pos-1..pos+4],"uccee"|"ucces"){both("KS",3)}
+                    else {both("X",3)}
+                },
+                b'i' if b"oea".contains(&after)=>("S","X",2),
+                b'i'|b'e'|b'y'=>both("S",2),
+                b'g'|b'q'|b'k'=>both("K",2),
+                b'c' if !matches!(after,b'e'|b'i')=>both("K",2),
+                _=>both("K",1)
+            },
+            _=>reject()
+        };
+        out.extend_from_slice(action.0.as_bytes());
+        alt.extend_from_slice(action.1.as_bytes());
+        pos+=action.2;
+    }
+    let distinct=out[origin..]!=alt[..];
+    out.push(9);
+    if distinct {out.extend_from_slice(&alt);}
+}
